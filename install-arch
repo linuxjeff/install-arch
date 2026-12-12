@@ -1,315 +1,579 @@
 #!/usr/bin/env bash
+#
+# install-arch - Instalador do Arch Linux a partir da archiso
+#
+# Uso:
+#   ./install-arch
+#
+# Variáveis de ambiente opcionais:
+#   MIRROR_URL  Mirror do pacman. Ex.:
+#               MIRROR_URL='http://10.0.0.103/$repo/os/$arch' ./install-arch
+#   TIMEZONE    Padrão: America/Sao_Paulo
+#   LOCALE      Padrão: pt_BR.UTF-8
+#   KEYMAP      Padrão: br-abnt2
+#   SWAP_SIZE   Padrão: 1G (particionamento automático)
+#   EXTRA_PKGS  Pacotes extras, separados por espaço
+#
+# Requisitos: archiso, root e conexão com a internet ou mirror local.
+#
+set -Eeuo pipefail
 
-CH_DPAR="0"
+TIMEZONE="${TIMEZONE:-America/Sao_Paulo}"
+LOCALE="${LOCALE:-pt_BR.UTF-8}"
+KEYMAP="${KEYMAP:-br-abnt2}"
+SWAP_SIZE="${SWAP_SIZE:-1G}"
+MIRROR_URL="${MIRROR_URL:-}"
+EXTRA_PKGS="${EXTRA_PKGS:-}"
 
-CH_UEFI="1"
+INSTALL_ROOT="/mnt"
+EFI_DIR="/boot/efi"
+PS3="Escolha uma opção: "
 
-LETRAD=""
-
-DROOT=""
-
-DSWAP=""
-
+UEFI=0
+PAR_MODE=""
+DISK=""
+ROOT_PART=""
+SWAP_PART=""
+EFI_PART=""
+BOOT_PART=""
 DHOST=""
-
-PHOST=""
-
-DINTE=`ip a|egrep '^2'|cut -d : -f 2|sed 's/^ *//'`
-
 DUSR=""
-
 NOMEDUSR=""
+DPASSWD=""
 
-DMAN="manual"
+msg()  { printf '\n\033[1;32m==>\033[0m %s\n' "$*"; }
+warn() { printf '\n\033[1;33m[AVISO]\033[0m %s\n' "$*" >&2; }
+die()  { printf '\n\033[1;31m[ERRO]\033[0m %s\n' "$*" >&2; exit 1; }
 
-DAUTO="automático"
+trap 'die "Falha inesperada na linha $LINENO. Abortando."' ERR
 
-DPASSWD0=""
+clear_screen() { clear 2>/dev/null || true; }
 
-DPASSWD1=""
+confirm() {
+	local answer
+	read -rp "$1 [s/N] " answer
+	[[ "${answer,,}" == "s" || "${answer,,}" == "sim" ]]
+}
 
-VUSR="Ver login"
-
-SSAIR="Sair"
-
-VSENHA="Ver senha"
-
-loadkeys br-abnt2
-
-echo "pt_BR.UTF-8 UTF-8" > /etc/locale.gen
-
-locale-gen
-
-export LANG=pt_BR.UTF-8
-
-ping -c 3 archlinux.org || echo "Não a conexão a internet" ; sleep 5
-
-timedatectl set-ntp true ; ln -sf /usr/share/zoneinfo/America/Sao_Paulo /etc/localtime ; clear ; echo "Hora exata:" ; echo "$(date +%H:%M)" ; sleep 10
-
-if [[ -e /sys/firmware/efi/efivars ]];
-	then
-		CH_UEFI="0"
-		
-fi
-
-clear ; echo "##########" ; fdisk -l | egrep "^Disco /dev/sd" ; echo "##########"
-
-echo "Qual o disco vai usar, exemplo sd[a-z]:"
-
-read LETRAD
-
-echo "particionamento "$DMAN" ou "$DAUTO""
-select i in "$DMAN" "$DAUTO"
-do
-	case "$i" in
-		"$DMAN"  )
-		CH_DPAR="0" ; break
-		;;
-
-	        "$DAUTO" )
-		CH_DPAR="1" ; break
-		;;
-	esac
-done
-
-if [[ "$CH_DPAR" = 0 ]];
-	then
-		clear ; echo "Usando tabela GPT, crie três partições a sda1 como partição “BIOS inicialização” de no mínimo 4MB a sda2 será a raiz do sistema e a sda3 será swap de no mínimo 512MB." ; sleep 10
-
-		fdisk /dev/sd"$LETRAD"
-
-                clear ; echo "Qual o número da partição que será a raiz?"
-                read DROOT
-
-		if [[ `mkfs.ext4 -m 1 -L ROOT /dev/sd"$LETRAD""$DROOT" -F` ]];
-        
-        		then
-				mount /dev/sd"$LETRAD""$DROOT" /mnt
-			else
-			echo "Erro na sintaxe" ; exit
-		fi
-
-		clear ; echo "Qual o número da partição que será a swap"
-
-		read DSWAP
-
-		if [[ `mkswap -L SWAP /dev/sd"$LETRAD""$DSWAP" -f` ]];
-		then
-			swapon /dev/sd"$LETRAD""$DSWAP"
-		else
-			echo "Erro na sintaxe"
-	
-		fi
-
+part_dev() {
+	local disk=$1
+	local num=$2
+	if [[ "$disk" =~ [0-9]$ ]]; then
+		printf '%sp%s' "$disk" "$num"
 	else
-		if [[ "$CH_UEFI" = 0 ]];
-			then
-				echo 'label: gpt' | sfdisk --force /dev/sd"$LETRAD"
+		printf '%s%s' "$disk" "$num"
+	fi
+}
 
-				echo 'size=+256M,type=01' | sfdisk --force /dev/sd"$LETRAD"
+wait_part() {
+	local part=$1
+	local i
+	for i in {1..20}; do
+		[[ -b "$part" ]] && return 0
+		sleep 0.2
+	done
+	return 1
+}
 
-				echo 'size=+1G,type=19' | sfdisk --force -N 2 /dev/sd"$LETRAD"
+list_disks() {
+	lsblk -dpno NAME,SIZE,MODEL,TYPE -e 7,11 \
+		| awk '$NF == "disk" && $1 !~ /^\/dev\/(zram|loop|ram|sr|fd)/ { NF--; print }'
+}
 
-				echo 'type=20' | sfdisk --force -N 3 /dev/sd"$LETRAD"
-				
-				mkfs.vfat -n EFI /dev/sd"$LETRAD"1
+archiso_disk() {
+	local src
+	local parent
+	src=$(findmnt -n -o SOURCE /run/archiso/bootmnt 2>/dev/null || true)
+	src="${src%%[*}"
+	[[ -n "$src" && -b "$src" ]] || return 0
+	parent=$(lsblk -no PKNAME "$src" 2>/dev/null | head -n1 || true)
+	if [[ -n "$parent" ]]; then
+		printf '/dev/%s' "$parent"
+	fi
+}
 
-				mkswap -L SWAP /dev/sd"$LETRAD"2 -f
+choose_disk() {
+	local input
+	local answer
+	local iso_disk
 
-				mkfs.ext4 -m 1 -L ROOT /dev/sd"$LETRAD"3 -F
-
-				mount /dev/sd"$LETRAD"3 /mnt
-
-				mkdir -p /mnt/boot/efi
-
-				mount /dev/sd"$LETRA"1 /mnt/boot/efi
-
-				swapon /dev/sd"$LETRAD"2
-
-			else
-				echo 'label: gpt' | sfdisk --force /dev/sd"$LETRAD"
-
-				echo 'size=+2M,type=04' | sfdisk --force /dev/sd"$LETRAD"
-
-				echo 'size=+1G,type=19' | sfdisk --force -N 2 /dev/sd"$LETRAD"
-
-				echo 'type=20' | sfdisk --force -N 3 /dev/sd"$LETRAD"
-				
-				mkswap -L SWAP /dev/sd"$LETRAD"2 -f
-
-				mkfs.ext4 -m 1 -L ROOT /dev/sd"$LETRAD"3 -F
-
-				mount /dev/sd"$LETRAD"3 /mnt
-
-				swapon /dev/sd"$LETRAD"2
-
-
+	iso_disk=$(archiso_disk)
+	clear_screen
+	msg "Discos disponíveis:"
+	list_disks
+	echo
+	while :; do
+		read -rp "Informe o disco (ex.: /dev/sda ou /dev/nvme0n1): " input
+		[[ -n "$input" ]] || { warn "Informe um disco."; continue; }
+		[[ "$input" == /dev/* ]] || input="/dev/$input"
+		if [[ "$input" =~ ^/dev/(loop|zram|sr|ram|fd) ]]; then
+			warn "$input não é um disco adequado para instalação."
+			continue
 		fi
-fi
-
-echo "Server = http://10.0.0.103/\$repo/os/\$arch" > /etc/pacman.d/mirrorlist
-
-cp -axv / /mnt
-
-cp -vaT /run/archiso/bootmnt/arch/boot/$(uname -m)/vmlinuz /mnt/boot/vmlinuz-linux
-
-genfstab -U /mnt >> /mnt/etc/fstab
-
-clear ; echo "Qual o nome do seu PC"
-
-read PHOST
-
-DHOST=`echo "$PHOST" | cut -d ' ' -f 1| tr 'A-Z' 'a-z' | tr -dc 'a-z|0-9'`
-
-clear ; echo "Qual o seu nome e sobrenome?"
-
-read NOMEDUSR
-
-DUSR=`echo "$NOMEDUSR" | cut -d ' ' -f 1| tr 'A-Z' 'a-z' | tr -dc 'a-z|0-9'`
-
-clear
-
-while [[ true ]];
-do
-
-echo "Digiti sua senha "$NOMEDUSR""
-
-read -s DPASSWD0
-
-echo "Repita a senha"
-
-read -s DPASSWD1
-
-clear
-
-if [[ "$DPASSWD0" = "$DPASSWD1" ]];
-	then
+		[[ -b "$input" ]] || { warn "$input não é um dispositivo de bloco."; continue; }
+		[[ "$(lsblk -dno TYPE "$input" 2>/dev/null)" == "disk" ]] \
+			|| { warn "$input não é um disco inteiro. Informe o disco, não uma partição."; continue; }
+		if [[ -n "$iso_disk" && "$input" == "$iso_disk" ]]; then
+			warn "$input é o disco da archiso. Escolha outro disco."
+			continue
+		fi
+		DISK=$input
 		break
+	done
+
+	msg "Partições atuais de $DISK:"
+	lsblk -o NAME,SIZE,FSTYPE,TYPE,MOUNTPOINTS "$DISK" || true
+	echo
+	warn "ATENÇÃO: TODOS os dados de $DISK serão apagados."
+	read -rp "Digite SIM para continuar: " answer
+	[[ "${answer,,}" == "sim" ]] || die "Operação cancelada."
+}
+
+choose_partition_mode() {
+	local opt
+
+	clear_screen
+	msg "Escolha o modo de particionamento:"
+	select opt in "Manual" "Automático"; do
+		case "$opt" in
+			Manual)
+				PAR_MODE="manual"
+				break
+				;;
+			Automático)
+				PAR_MODE="auto"
+				break
+				;;
+			*)
+				warn "Opção inválida."
+				;;
+		esac
+	done
+	[[ -n "$PAR_MODE" ]] || die "Seleção cancelada."
+}
+
+partition_auto() {
+	[[ "$SWAP_SIZE" =~ ^[1-9][0-9]*[KMG]$ ]] || die "SWAP_SIZE inválido (ex.: 1G): $SWAP_SIZE"
+
+	msg "Particionando $DISK em GPT (UEFI=$UEFI)..."
+	wipefs -a "$DISK"
+	if (( UEFI )); then
+		printf 'label: gpt\nsize=+512M,type=U\nsize=+%s,type=S\ntype=L\n' "$SWAP_SIZE" \
+			| sfdisk --force --lock "$DISK"
+		EFI_PART=$(part_dev "$DISK" 1)
+		SWAP_PART=$(part_dev "$DISK" 2)
+		ROOT_PART=$(part_dev "$DISK" 3)
 	else
-		echo "As senhas não são iguais."
-fi
+		printf 'label: gpt\nsize=+2M,type=21686148-6449-6E6F-744E-656564454649\nsize=+%s,type=S\ntype=L\n' "$SWAP_SIZE" \
+			| sfdisk --force --lock "$DISK"
+		BOOT_PART=$(part_dev "$DISK" 1)
+		SWAP_PART=$(part_dev "$DISK" 2)
+		ROOT_PART=$(part_dev "$DISK" 3)
+	fi
+	udevadm settle
 
-done
+	wait_part "$ROOT_PART" || die "Partição raiz $ROOT_PART não encontrada."
+	wait_part "$SWAP_PART" || die "Partição swap $SWAP_PART não encontrada."
+	if (( UEFI )); then
+		wait_part "$EFI_PART" || die "Partição EFI $EFI_PART não encontrada."
+	fi
 
-cat <<EOF > /mnt/root/part2.sh
+	msg "Formatando as partições..."
+	mkfs.ext4 -F -m 1 -L ROOT "$ROOT_PART"
+	mkswap -f -L SWAP "$SWAP_PART"
+	if (( UEFI )); then
+		mkfs.fat -F32 -n EFI "$EFI_PART"
+	fi
 
-sed -i 's/Storage=volatile/#Storage=auto/' /etc/systemd/journald.conf
+	msg "Montando o sistema em $INSTALL_ROOT..."
+	mount "$ROOT_PART" "$INSTALL_ROOT"
+	if (( UEFI )); then
+		mkdir -p "$INSTALL_ROOT$EFI_DIR"
+		mount "$EFI_PART" "$INSTALL_ROOT$EFI_DIR"
+	fi
+	swapon "$SWAP_PART"
+}
 
-rm /etc/udev/rules.d/81-dhcpcd.rules
+partition_manual() {
+	local n
 
-systemctl disable pacman-init.service choose-mirror.service
+	clear_screen
+	msg "Particionamento manual"
+	if (( UEFI )); then
+		cat <<EOF
+Sugestão de layout GPT:
+  - Partição 1: EFI System (>= 512M)
+  - Partição 2: swap (opcional)
+  - Partição 3: Linux filesystem (raiz)
 
-rm -r /etc/systemd/system/{choose-mirror.service,pacman-init.service,etc-pacman.d-gnupg.mount,getty@tty1.service.d}
+No fdisk, use o tipo "EFI System" para a partição EFI.
+EOF
+	else
+		cat <<EOF
+Sugestão de layout GPT:
+  - Partição 1: BIOS boot (>= 1M, tipo "BIOS boot")
+  - Partição 2: swap (opcional)
+  - Partição 3: Linux filesystem (raiz)
+EOF
+	fi
+	read -rp "Pressione ENTER para abrir o fdisk..." _
+	fdisk "$DISK"
+	udevadm settle
 
-rm /etc/systemd/scripts/choose-mirror
+	msg "Partições atuais:"
+	lsblk -o NAME,SIZE,FSTYPE,TYPE "$DISK"
 
-rm /etc/systemd/system/getty@tty1.service.d/autologin.conf
+	while :; do
+		read -rp "Número da partição raiz: " n
+		[[ "$n" =~ ^[0-9]+$ ]] || { warn "Informe um número."; continue; }
+		ROOT_PART=$(part_dev "$DISK" "$n")
+		[[ -b "$ROOT_PART" ]] || { warn "Partição $ROOT_PART não encontrada."; continue; }
+		break
+	done
 
-rm /root/{.automated_script.sh,.zlogin}
+	if (( UEFI )); then
+		while :; do
+			read -rp "Número da partição EFI: " n
+			[[ "$n" =~ ^[0-9]+$ ]] || { warn "Informe um número."; continue; }
+			EFI_PART=$(part_dev "$DISK" "$n")
+			[[ -b "$EFI_PART" ]] || { warn "Partição $EFI_PART não encontrada."; continue; }
+			break
+		done
+		[[ "$EFI_PART" != "$ROOT_PART" ]] \
+			|| die "A partição EFI não pode ser a mesma da raiz."
+		if confirm "Formatar $EFI_PART como FAT32? (apaga o conteúdo)"; then
+			mkfs.fat -F32 -n EFI "$EFI_PART"
+		fi
+	else
+		while :; do
+			read -rp "Número da partição BIOS boot: " n
+			[[ "$n" =~ ^[0-9]+$ ]] || { warn "Informe um número."; continue; }
+			BOOT_PART=$(part_dev "$DISK" "$n")
+			[[ -b "$BOOT_PART" ]] || { warn "Partição $BOOT_PART não encontrada."; continue; }
+			break
+		done
+	fi
 
-rm /etc/mkinitcpio-archiso.conf
+	read -rp "Número da partição swap (ENTER para não usar): " n
+	if [[ -n "$n" ]]; then
+		[[ "$n" =~ ^[0-9]+$ ]] || die "Número de swap inválido."
+		SWAP_PART=$(part_dev "$DISK" "$n")
+		[[ -b "$SWAP_PART" ]] || die "Partição $SWAP_PART não encontrada."
+		[[ "$SWAP_PART" != "$ROOT_PART" ]] \
+			|| die "A partição swap não pode ser a mesma da raiz."
+		if (( UEFI )); then
+			[[ "$SWAP_PART" != "$EFI_PART" ]] \
+				|| die "A partição swap não pode ser a mesma da EFI."
+		fi
+		if confirm "Formatar $SWAP_PART como swap? (apaga o conteúdo)"; then
+			mkswap -f -L SWAP "$SWAP_PART"
+		fi
+		swapon "$SWAP_PART"
+	fi
 
-rm -r /etc/initcpio
+	confirm "Formatar $ROOT_PART como ext4? (apaga o conteúdo)" \
+		|| die "A partição raiz precisa ser formatada."
+	mkfs.ext4 -F -m 1 -L ROOT "$ROOT_PART"
 
-pacman-key --init
+	msg "Montando o sistema em $INSTALL_ROOT..."
+	mount "$ROOT_PART" "$INSTALL_ROOT"
+	if (( UEFI )); then
+		mkdir -p "$INSTALL_ROOT$EFI_DIR"
+		mount "$EFI_PART" "$INSTALL_ROOT$EFI_DIR"
+	fi
+}
 
-pacman-key --populate archlinux
+setup_live() {
+	msg "Configurando teclado do ambiente live..."
+	loadkeys "$KEYMAP" 2>/dev/null || warn "Não foi possível carregar o teclado $KEYMAP."
+	if [[ -f /usr/share/i18n/SUPPORTED ]]; then
+		grep -qx "$LOCALE UTF-8" /usr/share/i18n/SUPPORTED \
+			|| die "Locale não suportado: $LOCALE"
+	fi
 
-ln -sf /usr/share/zoneinfo/America/Sao_Paulo /etc/localtime
+	timedatectl set-ntp true 2>/dev/null || warn "Não foi possível ativar o NTP."
+}
 
-hwclock --systohc
+setup_mirror() {
+	if [[ -n "$MIRROR_URL" ]]; then
+		msg "Usando mirror configurado: $MIRROR_URL"
+		printf 'Server = %s\n' "$MIRROR_URL" > /etc/pacman.d/mirrorlist
+	elif command -v reflector >/dev/null 2>&1; then
+		msg "Selecionando mirrors com reflector..."
+		reflector --latest 20 --protocol https --sort rate --save /etc/pacman.d/mirrorlist \
+			|| warn "reflector falhou; mantendo o mirrorlist atual."
+	fi
 
+	if ! ping -c 1 -W 3 -q archlinux.org >/dev/null 2>&1; then
+		warn "Sem resposta de archlinux.org. Verifique a conexão ou o mirror local."
+	fi
+
+	msg "Sincronizando os repositórios..."
+	pacman -Sy --noconfirm || die "Falha ao sincronizar os repositórios. Verifique a conexão/mirror."
+}
+
+install_base() {
+	local cpu_vendor
+	local -a pkgs=()
+	local -a extra=()
+
+	msg "Instalando o sistema base (pode demorar)..."
+	pkgs=(base archlinux-keyring linux linux-firmware mkinitcpio e2fsprogs tzdata sudo zsh nano grub networkmanager wpa_supplicant)
+	if (( UEFI )); then
+		pkgs+=(efibootmgr dosfstools)
+	fi
+
+	cpu_vendor=$(awk -F: '/^vendor_id/{gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo)
+	case "$cpu_vendor" in
+		GenuineIntel) pkgs+=(intel-ucode) ;;
+		AuthenticAMD) pkgs+=(amd-ucode) ;;
+	esac
+
+	if [[ -n "$EXTRA_PKGS" ]]; then
+		read -r -a extra <<< "$EXTRA_PKGS"
+		pkgs+=("${extra[@]}")
+	fi
+
+	pacstrap -K "$INSTALL_ROOT" "${pkgs[@]}" || die "Falha na instalação com pacstrap."
+}
+
+configure_fstab() {
+	if [[ -n "$MIRROR_URL" ]]; then
+		printf 'Server = %s\n' "$MIRROR_URL" > "$INSTALL_ROOT/etc/pacman.d/mirrorlist"
+	fi
+	genfstab -U "$INSTALL_ROOT" > "$INSTALL_ROOT/etc/fstab"
+}
+
+ask_identity() {
+	local input
+	local pass1
+	local pass2
+
+	clear_screen
+	while :; do
+		read -rp "Nome do PC (hostname): " input
+		input="${input,,}"
+		input="${input// /-}"
+		if [[ "$input" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+			DHOST=$input
+			break
+		fi
+		warn "Hostname inválido. Use letras minúsculas, números e hífen."
+	done
+
+	clear_screen
+	while :; do
+		read -rp "Login do usuário: " input
+		input="${input,,}"
+		input="${input// /}"
+		if [[ "$input" =~ ^[a-z][a-z0-9_-]{0,31}$ ]] \
+			&& ! grep -q "^${input}:" "$INSTALL_ROOT/etc/passwd"; then
+			DUSR=$input
+			break
+		fi
+		warn "Login inválido ou já existente. Comece com letra e use letras minúsculas, números, _ e -."
+	done
+
+	read -rp "Nome completo (opcional): " NOMEDUSR
+	NOMEDUSR="${NOMEDUSR//:/}"
+	[[ -n "$NOMEDUSR" ]] || NOMEDUSR=$DUSR
+
+	clear_screen
+	while :; do
+		IFS= read -rsp "Senha para $DUSR: " pass1
+		echo
+		IFS= read -rsp "Repita a senha: " pass2
+		echo
+		if [[ -z "$pass1" ]]; then
+			warn "A senha não pode ser vazia."
+			continue
+		fi
+		if [[ "$pass1" != "$pass2" ]]; then
+			warn "As senhas não conferem."
+			continue
+		fi
+		DPASSWD=$pass1
+		break
+	done
+}
+
+run_chroot_setup() {
+	cat > "$INSTALL_ROOT/root/install-arch-chroot.sh" <<'CHROOT_SCRIPT'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+hostname=$1
+username=$2
+fullname=$3
+timezone=$4
+locale=$5
+keymap=$6
+uefi=$7
+disk=$8
+
+trap 'echo "ERRO na linha $LINENO. Abortando." >&2' ERR
+
+IFS= read -r password || { echo "Senha não recebida." >&2; exit 1; }
+
+ln -sf "/usr/share/zoneinfo/$timezone" /etc/localtime
+hwclock --systohc || echo "Aviso: não foi possível ajustar o relógio de hardware." >&2
+
+{
+	printf '%s UTF-8\n' "$locale"
+	[[ "$locale" == "en_US.UTF-8" ]] || printf 'en_US.UTF-8 UTF-8\n'
+} > /etc/locale.gen
 locale-gen
+printf 'LANG=%s\n' "$locale" > /etc/locale.conf
+printf 'KEYMAP=%s\n' "$keymap" > /etc/vconsole.conf
 
-export LANG=pt_BR.UTF-8
+sed -i 's/^#Color/Color/; s/^#ParallelDownloads = 5/ParallelDownloads = 5/' /etc/pacman.conf
 
-echo "LANG=pt_BR.UTF-8" > /etc/locale.conf
+printf '%s\n' "$hostname" > /etc/hostname
+cat > /etc/hosts <<EOF
+127.0.0.1 localhost
+::1 localhost
+127.0.1.1 $hostname.localdomain $hostname
+EOF
 
-echo "KEYMAP=br-abnt2" > /etc/vconsole.conf
-
-echo $DHOST > /etc/hostname
-
-echo "127.0.0.1	localhost.localdomain	localhost
-::1		localhost.localdomain	localhost
-127.0.1.1	$DHOST.localdomain	$DHOST" > /etc/hosts
-
-systemctl enable dhcpcd
-
-cp /etc/netctl/examples/ethernet-dhcp /etc/netctl/$DINTE
-
-sed -i 's/Interface=eth0/Interface=$DINTE/' /etc/netctl/$DINTE
-
-netctl enable $DINTE
-
-mkinitcpio -P
+systemd-machine-id-setup
 
 passwd -l root
 
-sed -i 's/# Defaults log_output/Defaults timestamp_timeout=0/' /etc/sudoers
-sed -i 's/# %wheel ALL=(ALL) ALL/%wheel ALL=(ALL) ALL/' /etc/sudoers
+install -d -m 0755 /etc/sudoers.d
+cat > /etc/sudoers.d/10-wheel <<'EOF'
+%wheel ALL=(ALL:ALL) ALL
+Defaults timestamp_timeout=0
+EOF
+chmod 0440 /etc/sudoers.d/10-wheel
+visudo -cf /etc/sudoers.d/10-wheel
 
-useradd -m -G wheel -s /bin/zsh $DUSR
+if ! id "$username" >/dev/null 2>&1; then
+	useradd -m -G wheel -s /usr/bin/zsh "$username"
+fi
+usermod -c "$fullname" "$username"
+printf '%s:%s\n' "$username" "$password" | chpasswd
 
-usermod -c "$NOMEDUSR" $DUSR
+systemctl enable NetworkManager.service
+systemctl enable systemd-timesyncd.service
+systemctl enable fstrim.timer
 
-echo $DUSR:$DPASSWD0 | chpasswd
-
-if [[ $CH_UEFI = 0 ]];
-	then
-		grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id="Arch Linux"
-	else
-		grub-install --target=i386-pc /dev/sd$LETRAD
-	
+if command -v ssh-keygen >/dev/null 2>&1; then
+	rm -f /etc/ssh/ssh_host_*
+	ssh-keygen -A
 fi
 
-sed -i 's/#GRUB_THEME="\/path\/to\/gfxtheme"/GRUB_THEME="\/boot\/grub\/themes\/starfield\/theme.txt"/' /etc/default/grub
+if (( uefi )); then
+	grub-install --target=x86_64-efi --efi-directory=/boot/efi \
+		--bootloader-id="Arch Linux" --recheck
+else
+	grub-install --target=i386-pc --recheck "$disk"
+fi
 
-grub-mkconfig -o /boot/grub/grub.cfg
-
-exit
-
-EOF
-
-chmod 700 /mnt/root/part2.sh && arch-chroot /mnt/ root/part2.sh
-
-rm /mnt/root/part2.sh
-
-rm /mnt/root/install-arch
-
-rm /mnt/root/install.txt
-
-umount -R /mnt
-
-echo "=== MENU FINAL ==="
-
-echo "Seu login é: "$DUSR""
-
-select i in "$VUSR" "$VSENHA" chroot poweroff reboot "$SSAIR"
-do
-	case "$i" in
-		"$VUSR"  )
-			echo "Seu login é: "$DUSR""
-		;;
-
-		"$VSENHA")
-			clear ; echo "Sua senha: "$DPASSWD0""
-		;;
-
-	        chroot )
-			mount /dev/sd"$LETRAD""$DROOT" || mount /dev/sd"$LETRAD"3 ; arch-chroot /mnt /bin/zsh
-		;;
-
-		poweroff )
-	 		poweroff -f
-         	;;
-		
-      		reboot   )
-         		reboot -f
-         	;;
-
-	        "$SSAIR" )
-			break	
-		;;
-
-	esac
+for theme in /boot/grub/themes/starfield/theme.txt /usr/share/grub/themes/starfield/theme.txt; do
+	if [[ -f "$theme" ]]; then
+		if grep -q '^#*GRUB_THEME=' /etc/default/grub; then
+			sed -i "s|^#*GRUB_THEME=.*|GRUB_THEME=\"$theme\"|" /etc/default/grub
+		else
+			printf 'GRUB_THEME="%s"\n' "$theme" >> /etc/default/grub
+		fi
+		break
+	fi
 done
+sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=5/' /etc/default/grub
+
+mkinitcpio -P
+grub-mkconfig -o /boot/grub/grub.cfg
+CHROOT_SCRIPT
+
+	chmod 0700 "$INSTALL_ROOT/root/install-arch-chroot.sh"
+	if ! printf '%s\n' "$DPASSWD" | arch-chroot "$INSTALL_ROOT" /root/install-arch-chroot.sh \
+		"$DHOST" "$DUSR" "$NOMEDUSR" "$TIMEZONE" "$LOCALE" "$KEYMAP" "$UEFI" "$DISK"; then
+		rm -f "$INSTALL_ROOT/root/install-arch-chroot.sh"
+		die "Falha na configuração dentro do chroot."
+	fi
+	rm -f "$INSTALL_ROOT/root/install-arch-chroot.sh"
+}
+
+final_menu() {
+	local opt
+
+	clear_screen
+	msg "Instalação concluída!"
+	printf 'Hostname: %s\nLogin: %s\n\n' "$DHOST" "$DUSR"
+
+	while :; do
+		echo "=== MENU FINAL ==="
+		select opt in "Ver login" "Ver senha" "Entrar no sistema (chroot)" "Desligar" "Reiniciar" "Sair"; do
+			case "$opt" in
+				"Ver login")
+					echo "Login: $DUSR"
+					;;
+				"Ver senha")
+					echo "Senha: $DPASSWD"
+					;;
+				"Entrar no sistema (chroot)")
+					mount "$ROOT_PART" "$INSTALL_ROOT"
+					if (( UEFI )); then
+						mkdir -p "$INSTALL_ROOT$EFI_DIR"
+						mount "$EFI_PART" "$INSTALL_ROOT$EFI_DIR"
+					fi
+					arch-chroot "$INSTALL_ROOT" /bin/bash || true
+					umount -R "$INSTALL_ROOT" \
+						|| warn "Não foi possível desmontar $INSTALL_ROOT."
+					;;
+				"Desligar")
+					poweroff -f
+					;;
+				"Reiniciar")
+					reboot -f
+					;;
+				"Sair")
+					exit 0
+					;;
+				*)
+					warn "Opção inválida."
+					;;
+			esac
+			break
+		done
+	done
+}
+
+main() {
+	[[ $EUID -eq 0 ]] || die "Execute este script como root."
+	command -v pacstrap >/dev/null 2>&1 || die "pacstrap não encontrado. Execute a partir da archiso."
+	[[ -e "/usr/share/zoneinfo/$TIMEZONE" ]] || die "Timezone inválido: $TIMEZONE"
+	if mountpoint -q "$INSTALL_ROOT"; then
+		die "$INSTALL_ROOT já está montado. Desmonte antes de continuar."
+	fi
+	if [[ ! -d /run/archiso ]]; then
+		warn "archiso não detectada."
+		confirm "Continuar mesmo assim? O sistema atual pode ser alterado." \
+			|| die "Cancelado."
+	fi
+
+	if [[ -d /sys/firmware/efi ]]; then
+		UEFI=1
+	fi
+
+	setup_live
+	setup_mirror
+	choose_disk
+	choose_partition_mode
+	if [[ "$PAR_MODE" == "auto" ]]; then
+		partition_auto
+	else
+		partition_manual
+	fi
+
+	install_base
+	configure_fstab
+	ask_identity
+	run_chroot_setup
+
+	umount -R "$INSTALL_ROOT" || die "Falha ao desmontar $INSTALL_ROOT."
+	sync
+	final_menu
+}
+
+main "$@"
